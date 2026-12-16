@@ -20,3 +20,5 @@ La selección empieza en 640 × 480. Mantiene el modo anterior ante fluctuacione
 Trabaja en una copia del cliente con sus dependencias instaladas, incluido el SDK y los módulos locales que importa renderer.js. Revisa las diferencias antes de sustituir los tres archivos. Si usas el script, indica el directorio con `-Destino` para evitar la detección automática. No distribuyas las copias de respaldo.
 
 Antes de desplegar, verifica con cámara real el permiso denegado, una escena con poca luz y el cierre de las pistas al terminar. Los FPS simulados no equivalen a mediciones de hardware.
+
+Si el vídeo deja de entregar cuadros, la prueba cancela la espera y devuelve 0 FPS. La alternativa sin callbacks nativos usa el contador del vídeo, no la frecuencia de refresco de la pantalla. Al seleccionar un dispositivo concreto no se sustituye por la cámara predeterminada.

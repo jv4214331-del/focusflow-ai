@@ -76,27 +76,54 @@ async function countFramesTrack(track, ms, settleMs) {
     finally { if (reader) { try { await reader.cancel(); } catch { /* sin lector */ } } }
 }
 
-// Plan B: cuadros presentados por el <video> (usa presentedFrames si el navegador lo da; si no, cuenta llamadas).
-function countFramesVideo(v, ms, settleMs) {
+// No confundir el refresco de la pantalla con cuadros reales de la cámara.
+function countFramesVideo(video, ms, settleMs, graceMs = 1000) {
     return new Promise((resolve) => {
-        let first = null, last = null, calls = 0, start = 0;
-        const end = performance.now() + ms + settleMs;
-        const tick = (_now, meta) => {
+        const start = performance.now();
+        const native = typeof video.requestVideoFrameCallback === 'function';
+        let first = null, last = null, calls = 0, handle, finished = false;
+
+        function finish() {
+            if (finished) return;
+            finished = true;
+            clearTimeout(deadline);
+            try {
+                if (native) video.cancelVideoFrameCallback?.(handle);
+                else cancelAnimationFrame(handle);
+            } catch { /* el elemento ya se liberó */ }
+            const elapsed = first && last ? last.t - first.t : 0;
+            const frames = first && last ? last.p - first.p : 0;
+            const fps = elapsed >= 200 && frames > 0 ? frames * 1000 / elapsed : 0;
+            resolve({ fps, count: calls, method: 'video' });
+        }
+
+        function schedule() {
+            handle = native ? video.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
+        }
+
+        function tick(_now, metadata) {
+            if (finished) return;
             const t = performance.now();
-            if (!start) start = t;
-            else if (t - start >= settleMs) {
-                const p = meta && typeof meta.presentedFrames === 'number' ? meta.presentedFrames : null;
-                if (!first) first = { t, p };
-                last = { t, p }; calls += 1;
-            }
-            if (t < end) { if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else requestAnimationFrame(tick); }
-            else {
-                if (!first || !last || last.t - first.t < 200) return resolve({ fps: 0, count: calls, method: 'video' });
-                const n = (first.p != null && last.p != null) ? last.p - first.p : calls - 1;
-                resolve({ fps: n / ((last.t - first.t) / 1000), count: calls, method: 'video' });
-            }
-        };
-        if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick); else requestAnimationFrame(tick);
+            try {
+                if (t - start >= settleMs) {
+                    const p = native ? metadata?.presentedFrames ?? calls
+                        : video.getVideoPlaybackQuality?.().totalVideoFrames;
+                    if (!Number.isFinite(p)) return finish();
+                    last = { t, p };
+                    first ??= last;
+                    calls++;
+                }
+                if (t - start >= ms + settleMs) finish();
+                else schedule();
+            } catch { finish(); }
+        }
+
+        const deadline = setTimeout(() => {
+            // Una cámara congelada no debe aprobar por una ráfaga inicial.
+            first = null;
+            finish();
+        }, ms + settleMs + graceMs);
+        try { schedule(); } catch { finish(); }
     });
 }
 
@@ -108,8 +135,9 @@ async function measure(stream, ms, settleMs = 500, opts = {}) {
     v.style.cssText = 'position:fixed;right:0;bottom:0;width:2px;height:2px;opacity:0.02;pointer-events:none;';
     v.srcObject = stream;
     document.body.appendChild(v);
+    let uiOn = true;
     try {
-        await v.play();
+        await withTimeout(v.play(), 4000);
         const t0 = performance.now();
         while (!v.videoWidth && performance.now() - t0 < 2500) await sleep(50);
         if (!v.videoWidth) return { fps: 0, luma: null, lumaStd: null, width: 0, height: 0, controls: [], capApplied: false };
@@ -117,14 +145,14 @@ async function measure(stream, ms, settleMs = 500, opts = {}) {
         const controls = describeControls(track);
         const capApplied = opts.cap ? await capExposure(track) : false;
         let declared = null; try { declared = (track.getSettings() || {}).frameRate || null; } catch { /* sin ajustes */ }
-        let uiFrames = 0, uiOn = true;
+        let uiFrames = 0;
         const uiStart = performance.now();
         const uiLoop = () => { uiFrames += 1; if (uiOn) requestAnimationFrame(uiLoop); };   // ¿la interfaz va fluida? (descarta una app saturada)
         requestAnimationFrame(uiLoop);
         const [viaTrack, viaVideo] = await Promise.all([countFramesTrack(track, ms, settleMs), countFramesVideo(v, ms, settleMs)]);
         uiOn = false;
         const uiFps = (uiFrames * 1000) / Math.max(200, performance.now() - uiStart);
-        const res = (viaTrack && viaTrack.fps > 0) ? viaTrack : viaVideo;
+        const res = (viaTrack && Number.isFinite(viaTrack.fps) && viaTrack.fps > 0) ? viaTrack : viaVideo;
         let luma = null, lumaStd = null;
         try {
             const c = document.createElement('canvas'); c.width = 64; c.height = 48;
@@ -137,6 +165,7 @@ async function measure(stream, ms, settleMs = 500, opts = {}) {
         } catch { /* sin acceso al cuadro */ }
         return { fps: res.fps, fpsVideo: viaVideo.fps, declaredFps: declared, method: res.method, luma, lumaStd, width: v.videoWidth, height: v.videoHeight, uiFps, controls, capApplied };
     } finally {
+        uiOn = false;
         v.remove();
         v.srcObject = null;
     }
@@ -198,11 +227,14 @@ async function selectMode(cam, report, progress, measureMode = trial) {
 //  - preferred: deviceId elegido a mano (si hay uno, solo se prueba esa cámara).
 async function probeAll({ preferred = null, onProgress = () => {}, light = null } = {}) {
     let cams = await listCameras();
-    if (!cams.length || cams.some((c) => !c.deviceId)) {                  // sin permiso aún: se abre una vez la cámara para obtener ids y nombres
+    if (!preferred && (!cams.length || cams.some((c) => !c.deviceId))) {                  // sin permiso aún: se abre una vez la cámara para obtener ids y nombres
         try { const s = await open(null, 640, 480); s.getTracks().forEach((t) => t.stop()); await sleep(250); } catch { /* se sigue */ }
         cams = await listCameras();
     }
-    if (preferred) cams = cams.filter((c) => c.deviceId === preferred);
+    if (preferred) {
+        cams = cams.filter((c) => c.deviceId === preferred);
+        if (!cams.length) cams = [{ deviceId: preferred, label: 'Selected camera' }];
+    }
     if (!cams.length) cams = [{ deviceId: null, label: 'Default camera' }];
     cams = cams.slice(0, 3);
 
@@ -218,7 +250,7 @@ async function probeAll({ preferred = null, onProgress = () => {}, light = null 
         if (r.uiFps) report.uiFps = Math.max(report.uiFps || 0, r.uiFps);
         done += 1;
     }
-    const usable = report.cameras.filter((c) => !c.error && c.fps > 0).sort((a, b) => b.fps - a.fps);
+    const usable = report.cameras.filter((c) => !c.error && Number.isFinite(c.fps) && c.fps > 0).sort((a, b) => b.fps - a.fps);
     if (!usable.length) return report;
     const cam = usable[0];
 
@@ -264,4 +296,4 @@ async function probeAll({ preferred = null, onProgress = () => {}, light = null 
     return report;
 }
 
-module.exports = { probeAll, listCameras, FPS_OK, improvesMode, selectMode };
+module.exports = { probeAll, listCameras, FPS_OK, improvesMode, selectMode, countFramesVideo };

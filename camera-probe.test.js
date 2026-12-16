@@ -28,3 +28,36 @@ test('stop at target and skip low resolutions when already usable', async () => 
 test('try lighter modes only below minimum', async () => {
     assert.deepEqual(await simulate(18, [19, 16, 28]), [480, 28, 4]);
 });
+
+const { countFramesVideo } = require('./camera-probe');
+
+test('stalled video releases callback, ignores late frames and reports zero', async () => {
+    let cancelled, callback, requests = 0;
+    const video = {
+        requestVideoFrameCallback(fn) { requests++; callback = fn; return 123; },
+        cancelVideoFrameCallback(id) { cancelled = id; }
+    };
+    const result = await countFramesVideo(video, 5, 0, 10);
+    assert.equal(result.fps, 0);
+    assert.equal(cancelled, 123);
+    callback(0, { presentedFrames: 1 });
+    assert.equal(requests, 1);
+});
+
+test('unsupported frame delivery does not block the probe', async () => {
+    const video = { requestVideoFrameCallback() { throw Error('unsupported'); } };
+    assert.equal((await countFramesVideo(video, 10, 0)).fps, 0);
+});
+
+test('native video uses the difference between frame counters', async () => {
+    let counter = 0;
+    const video = {
+        requestVideoFrameCallback(fn) {
+            return setTimeout(() => fn(0, { presentedFrames: ++counter }), 20);
+        },
+        cancelVideoFrameCallback: clearTimeout
+    };
+    const measured = await countFramesVideo(video, 350, 0);
+    assert.ok(measured.fps > 0);
+    assert.equal(measured.count, counter);
+});
