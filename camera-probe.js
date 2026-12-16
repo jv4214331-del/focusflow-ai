@@ -169,6 +169,31 @@ async function trial(deviceId, mode, ms, settleMs = 500, opts = {}) {
     }
 }
 
+// El salto de umbral importa incluso cuando la diferencia es menor que 1 FPS.
+function improvesMode(current, candidate) {
+    if (candidate.error || !Number.isFinite(candidate.fps)) return false;
+    return candidate.fps > current.fps + 1 ||
+        [25, FPS_OK].some(limit => current.fps < limit && candidate.fps >= limit);
+}
+
+async function selectMode(cam, report, progress, measureMode = trial) {
+    const { fps, luma, lumaStd, method } = cam;
+    let best = { ...MODES[0], fps, luma, lumaStd, method };
+    report.modes.push({ id: `${best.w}x${best.h}`, fps, luma });
+    for (const group of [MODES.slice(1), FALLBACK_MODES]) {
+        if (group === FALLBACK_MODES && best.fps >= 25) break;
+        for (const mode of group) {
+            if (best.fps >= FPS_OK) return best;
+            progress(`${mode.w}×${mode.h}`);
+            const result = await measureMode(cam.deviceId, mode, 1200);
+            const { fps, luma, lumaStd, method, error } = result;
+            report.modes.push({ id: `${mode.w}x${mode.h}`, fps, luma, error });
+            if (improvesMode(best, result)) best = { ...mode, fps, luma, lumaStd, method };
+        }
+    }
+    return best;
+}
+
 // Prueba cámaras y modos. onProgress(hecho, total, texto) para mostrar avance.
 //  - preferred: deviceId elegido a mano (si hay uno, solo se prueba esa cámara).
 async function probeAll({ preferred = null, onProgress = () => {}, light = null } = {}) {
@@ -198,27 +223,7 @@ async function probeAll({ preferred = null, onProgress = () => {}, light = null 
     const cam = usable[0];
 
     // 2) En esa cámara, ¿qué modo sostiene mejor los cuadros? Se prefiere el más ligero que llegue a FPS_OK.
-    const first = { w: MODES[0].w, h: MODES[0].h, fps: cam.fps, luma: cam.luma, lumaStd: cam.lumaStd, method: cam.method };
-    report.modes.push({ id: `${first.w}x${first.h}`, fps: first.fps, luma: first.luma });
-    let best = first;
-    if (first.fps < FPS_OK) {
-        for (const m of MODES.slice(1)) {
-            onProgress(done, totalSteps, `${m.w}×${m.h}`);
-            const r = await trial(cam.deviceId, m, 1200);
-            report.modes.push({ id: `${m.w}x${m.h}`, fps: r.fps, luma: r.luma, error: r.error });
-            if (!r.error && r.fps > best.fps + 1) best = { w: m.w, h: m.h, fps: r.fps, luma: r.luma, lumaStd: r.lumaStd, method: r.method };
-            if (best.fps >= FPS_OK) break;
-        }
-        if (best.fps < 25) {                                               // ninguna cámara llega: se prueban modos aún más ligeros
-            for (const m of FALLBACK_MODES) {
-                onProgress(done, totalSteps, `${m.w}×${m.h}`);
-                const r = await trial(cam.deviceId, m, 1200);
-                report.modes.push({ id: `${m.w}x${m.h}`, fps: r.fps, luma: r.luma, error: r.error });
-                if (!r.error && r.fps > best.fps + 1) best = { w: m.w, h: m.h, fps: r.fps, luma: r.luma, lumaStd: r.lumaStd, method: r.method };
-                if (best.fps >= FPS_OK) break;
-            }
-        }
-    }
+    let best = await selectMode(cam, report, label => onProgress(done, totalSteps, label));
     done = totalSteps;
     onProgress(done, totalSteps, '');
     report.controls = cam.controls || [];
@@ -233,7 +238,7 @@ async function probeAll({ preferred = null, onProgress = () => {}, light = null 
     if (!report.ok) {
         const mode = { w: best.w, h: best.h };
         const keep = (r, cap) => {
-            if (r.error || !(r.fps > best.fps + 1)) return false;
+            if (!improvesMode(best, r)) return false;
             best = { ...best, fps: r.fps, luma: r.luma, lumaStd: r.lumaStd, cap };
             report.best = { deviceId: cam.deviceId, label: cam.label, w: best.w, h: best.h, fps: best.fps, luma: best.luma, lumaStd: best.lumaStd, method: best.method, cap };
             report.ok = best.fps >= 25;
@@ -259,4 +264,4 @@ async function probeAll({ preferred = null, onProgress = () => {}, light = null 
     return report;
 }
 
-module.exports = { probeAll, listCameras, FPS_OK };
+module.exports = { probeAll, listCameras, FPS_OK, improvesMode, selectMode };
